@@ -12,7 +12,7 @@
 | Outcome | Assign 1 for a final official Up payout and 0 for a final Down payout, joined by immutable venue/condition/outcome IDs. Read each rule's benchmark, endpoints, tie convention and exceptional procedures. Apply the official payout even if both spot exchanges moved the other way. |
 | Exceptional resolutions | Keep pending, disputed, void, fractional and unmatched payouts in a separate status count. Withhold them from binary scores. Preserve each observed resolution version, source, first receipt and later corrections. Publish both as-of and restated label counts when revisions affect a result. |
 
-Preserve the exact market rule, the opening and closing benchmark definition, its unit and precision, the observation interval, trading cutoff, published resolution, final payout and when each became knowable. A final result retrieved later can label an earlier frozen forecast. Its retrieval time cannot establish that it was available to earlier training runs. Market discovery, settlement and access evidence are in [Prediction markets](PREDICTION_MARKETS.md).
+Preserve the exact market rule, the opening and closing benchmark definition, its unit and precision, the observation interval, trading cutoff, published resolution, final payout and when each became knowable. A final result retrieved later can label an earlier frozen forecast. Its retrieval time cannot establish that it was available to earlier training runs. Market discovery, settlement and access evidence are in [the feasibility assessment](FEASIBILITY.md#target-and-data).
 
 ## Point-in-time capture
 

@@ -1,0 +1,1 @@
+"""FastBot offline research foundation."""

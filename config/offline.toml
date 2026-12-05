@@ -1,0 +1,4 @@
+schema_version = 1
+mode = "offline"
+execution_enabled = false
+network_enabled = false

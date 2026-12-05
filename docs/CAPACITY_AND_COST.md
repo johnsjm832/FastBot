@@ -28,7 +28,7 @@
 | Raw + normalized GB produced per 30 days | 14.13 | 92.79 |
 | Seven days raw + 90 days normalized, steady-state GB | 17.64 | 119.18 |
 
-Calculate daily GB by summing records/s × bytes/record × 86,400 / 1,000,000,000 across classes. Rates, compression ratios and record sizes are assumptions. Price precision, token-ID length, full book snapshots on reconnect, frequent contract rollovers, TLS and retransmission could materially change the result. A fee/reference feed, discovery, heartbeats, feature tables and audit logs need separate metering. Limit discovery by interval and subscription by eligible contract assets. Deduplicate requests, rate-limit reconnects and respect endpoint-specific limits. [Spot source limits](SPOT_DATA.md) · [Prediction-market discovery and data](PREDICTION_MARKETS.md)
+Calculate daily GB by summing records/s × bytes/record × 86,400 / 1,000,000,000 across classes. Rates, compression ratios and record sizes are assumptions. Price precision, token-ID length, full book snapshots on reconnect, frequent contract rollovers, TLS and retransmission could materially change the result. A fee/reference feed, discovery, heartbeats, feature tables and audit logs need separate metering. Limit discovery by interval and subscription by eligible contract assets. Deduplicate requests, rate-limit reconnects and respect endpoint-specific limits. [Spot and prediction-market data assessment](FEASIBILITY.md#target-and-data)
 
 ## Retention and replay
 

@@ -1,0 +1,2 @@
+# Optional public WebSocket transport only. Offline replay uses the standard library.
+websockets==16.0

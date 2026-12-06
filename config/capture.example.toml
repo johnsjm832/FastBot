@@ -1,0 +1,7 @@
+# Copy to capture.local.toml. Enter references to actual grants for each
+# venue only after confirming rights for public trade capture and local retention.
+schema_version = 1
+
+[grants]
+kraken = ""
+binance_us = ""

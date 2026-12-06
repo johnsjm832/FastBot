@@ -1,0 +1,38 @@
+# Phase F2 • BTC/USD spot trades
+
+The collector accepts trade messages from the Kraken v2 BTC/USD channel and the Binance.US BTCUSD raw trade stream. Each adapter emits the versioned F1 spot schema. Kraken publishes taker side; Binance.US publishes whether the buyer was the maker. On Binance.US, `m=true` maps to an aggressive sell. BTC/USD excludes BTC/USDT. See the [Kraken trade specification](https://docs.kraken.com/api/docs/websocket-v2/trade/) and [Binance.US stream specification](https://github.com/binance-us/binance-us-api-docs/blob/master/web-socket-streams.md#trade-streams).
+
+## Verify locally
+
+From the repository root, run the commands below. The JSONL fixture uses invented observations from both venues. It includes an overlapping snapshot and update and a jump in Kraken trade IDs. Repeating the replay exercises restart deduplication.
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 -m fastbot.capture replay --db local.sqlite
+python3 -m fastbot.capture replay --db local.sqlite
+```
+
+The database keeps compressed wire payloads, normalized trade rows, per-source cursors and diagnostic notices. Use a fresh database for an independent run. Inspect the archive from Python, for example:
+
+```python
+import sqlite3
+
+with sqlite3.connect("local.sqlite") as db:
+    print(db.execute("SELECT venue, COUNT(*) FROM trades GROUP BY venue").fetchall())
+    print(db.execute("SELECT venue, kind, COUNT(*) FROM notices GROUP BY venue, kind").fetchall())
+```
+
+The storage format is SQLite for this single-writer pilot. One transaction couples the frame and its disposition with accepted trades and cursor changes. Preserve the database, using SQLite's consistent backup interface, when auditing a run. A new receipt of the same payload consumes archive space. Replaying the identical timestamped delivery is idempotent. No automatic retention policy has been chosen. A recorded gap marks incomplete coverage; a subsequent connection cannot establish recovery of missing observations.
+
+## Operator-run public-feed validation
+
+Collecting and retaining observations requires source-specific rights for the operator, intended use and region. Record references to those rights in a local copy of `config/capture.example.toml`. An entry is an operator attestation. It cannot establish licensing, trading eligibility, or rights for model training. The example grants no access. The F1 synthetic replay manifest is separate.
+
+For an authorized local session, the optional transport dependency is `websockets==16.0` (BSD-3-Clause, no declared runtime dependencies). The installed distribution was inspected for version, license and dependency metadata. Offline ingestion uses Python's standard library. [Upstream library](https://github.com/python-websockets/websockets)
+
+```sh
+python3 -m pip install -r requirements-stream.txt
+python3 -m fastbot.capture live --permissions capture.local.toml --db observations.sqlite --seconds 30
+```
+
+Check the per-venue status, rejected frames, feed silence, disconnects, gaps and duplicates. Verify both aggressor directions against permitted representative messages. Measure arrival lag and normalization lag separately. Future source timestamps are rejected under the F1 clock policy; repeated rejections warrant investigation of clock synchronization. A quiet market may have no trades even with a healthy connection. Duration and a clean exit alone do not certify completeness or latency. Validate the capture region, terms, disk growth and restart behavior before any continuous collection.

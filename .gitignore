@@ -1,3 +1,8 @@
 __pycache__/
 *.py[cod]
 .venv/
+
+# Local observations and operator-specific data grants
+*.sqlite*
+*.db
+capture.local.toml

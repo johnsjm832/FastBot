@@ -20,4 +20,5 @@ Use `python3 -m fastbot --help` for local file options and the point-in-time cut
 - [Research protocol](docs/RESEARCH_PROTOCOL.md)
 - [Capacity and cost](docs/CAPACITY_AND_COST.md)
 - [Feasibility, architecture and security](docs/FEASIBILITY.md)
+- [Independent F0–F2 review](docs/F0-F2_REVIEW.md)
 - [Peer review cadence](AGENTS.md)

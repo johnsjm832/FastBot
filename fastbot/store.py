@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
 import hashlib
 import json
+import math
 import sqlite3
 import zlib
 
@@ -157,7 +158,7 @@ class Store:
         self._db.execute('INSERT OR REPLACE INTO cursors VALUES (?,?,?,?,?)', (*key, str(high_id), high_time))
         return ordered
 
-    def _put(self, row, received, normalized, frame_id):
+    def _put(self, row, received, normalized, frame_id, max_lag_seconds):
         key = tuple(row[name] for name in _IDENTITY)
         prior = self._db.execute('SELECT * FROM trades WHERE ' + _KEY_WHERE, key).fetchone()
         delivery = (normalized, received, frame_id)
@@ -172,10 +173,22 @@ class Store:
         columns = ','.join(row)
         params = ','.join('?' for _ in row)
         self._db.execute(f'INSERT INTO trades ({columns}) VALUES ({params})', tuple(row.values()))
-        return 'trade' if self._observe(row, frame_id, normalized) else 'out_of_order'
+        ordered = self._observe(row, frame_id, normalized)
+        if max_lag_seconds is not None:
+            lag = (datetime.fromisoformat(received) - datetime.fromisoformat(row['event_at'])).total_seconds()
+            if lag > max_lag_seconds:
+                self._notice(row['venue'], 'stale_on_arrival',
+                             f"trade {row['trade_id']} arrived {lag:.6f}s after its event; limit {max_lag_seconds}s",
+                             normalized, frame_id)
+                return 'stale_trade'
+        return 'trade' if ordered else 'out_of_order'
 
-    def ingest(self, venue, raw, received_at, normalized_at, source_id):
+    def ingest(self, venue, raw, received_at, normalized_at, source_id, *, max_lag_seconds=None):
         """Archive one UTF-8 JSON frame. Supply None for the live normalization clock."""
+        if max_lag_seconds is not None and (
+            type(max_lag_seconds) not in (int, float) or not math.isfinite(max_lag_seconds) or max_lag_seconds < 0
+        ):
+            raise ValueError('max_lag_seconds must be finite and nonnegative')
         received = _timestamp(_time(received_at, 'received_at'))
         payload = raw.encode('utf-8')
         digest = hashlib.sha256(payload).hexdigest()
@@ -184,7 +197,7 @@ class Store:
                                      'AND received_at=? AND payload_sha256=?',
                                      (venue, source_id, received, digest)).fetchone()
             if prior:
-                return 'duplicate' if prior['status'] in {'trade', 'out_of_order'} else prior['status']
+                return 'duplicate' if prior['status'] in {'trade', 'stale_trade', 'out_of_order'} else prior['status']
             frame_id = self._db.execute(
                 'INSERT INTO raw_frames(venue,source_id,received_at,normalized_at,payload_sha256,payload_zlib,status) '
                 "VALUES (?,?,?,?,?,?,'pending')", (venue, source_id, received, received, digest, zlib.compress(payload))
@@ -204,11 +217,11 @@ class Store:
                 normalized = normalized or _clock()
                 if normalized < received:
                     raise _ClockInversion('normalization clock precedes receipt')
-                statuses = {self._put(row, received, normalized, frame_id) for row in validated}
+                statuses = {self._put(row, received, normalized, frame_id, max_lag_seconds) for row in validated}
                 if frame.get('type') == 'snapshot' and venue == 'kraken' and validated:
                     status = 'snapshot'
                 else:
-                    status = next((s for s in ('trade', 'out_of_order', 'duplicate') if s in statuses), 'control')
+                    status = next((s for s in ('trade', 'stale_trade', 'out_of_order', 'duplicate') if s in statuses), 'control')
             except (ValueError, DecimalException, RecursionError) as exc:
                 self._db.execute('ROLLBACK TO frame_data')
                 status = 'rejected'

@@ -118,6 +118,20 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(steps, ['validate', 'clock'])
         self.assertEqual(self.reader.execute('SELECT normalized_at FROM trades').fetchone(), (NORMALIZED,))
 
+    def test_stale_on_arrival_requires_at_least_one_timely_ordered_unique_trade(self):
+        def live(raw):
+            return self.store.ingest('kraken', raw, LATER, LATER, 'kraken', max_lag_seconds=0.5)
+
+        self.assertEqual(live(batch(trade(1))), 'stale_trade')
+        self.assertEqual(live(batch(trade(1))), 'duplicate')
+        self.assertEqual(live(batch(trade(1), trade(2))), 'stale_trade')
+        self.assertEqual(live(batch(trade(3), trade(4, timestamp='2025-01-01T12:00:00.500000Z'))), 'trade')
+        self.assertEqual(live(batch(trade(0, timestamp=LATER))), 'out_of_order')
+        self.assertEqual(self.reader.execute('SELECT count(*) FROM trades').fetchone(), (5,))
+        notices = self.reader.execute("SELECT detail FROM notices WHERE kind='stale_on_arrival'").fetchall()
+        self.assertEqual(len(notices), 3)
+        self.assertTrue(all('1.000000s' in detail and '0.5s' in detail for (detail,) in notices))
+
     def test_storage_failure_rolls_back_and_disables_writer(self):
         self.reader.execute("CREATE TRIGGER disk_failure BEFORE INSERT ON trades BEGIN "
                             "SELECT RAISE(ABORT, 'simulated storage failure'); END")

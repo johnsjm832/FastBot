@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from .records import parse_record
+from .records import _time, parse_record
 
 
 class SubscriptionError(ValueError):
@@ -81,7 +81,7 @@ def _kraken(frame):
     return trades
 
 
-def _binance(frame):
+def _binance(frame, received_at):
     if "code" in frame or "error" in frame:
         raise SubscriptionError("Binance.US reported a request error")
     if "result" in frame:
@@ -103,12 +103,17 @@ def _binance(frame):
         raise ValueError("expected a Binance.US BTCUSD raw trade")
     # T is the trade clock; E is the exchange's message creation clock.
     millis = _unsigned(frame.get("T"), "T")
-    if "E" in frame:
-        _unsigned(frame["E"], "E")
     try:
         instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=millis)
     except OverflowError as exc:
         raise ValueError("Binance.US trade time exceeds the v1 timestamp range") from exc
+    if "E" in frame:
+        published = _unsigned(frame["E"], "E")
+        receipt = _time(received_at, "received_at")
+        delta = receipt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+        receipt_ms = delta // timedelta(milliseconds=1)
+        if not millis <= published <= receipt_ms:
+            raise ValueError("expected event_at <= publication time <= received_at")
     return [{
         "source_schema": "binance_us.ws.trade",
         "event_at": instant.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -133,7 +138,7 @@ def decode(venue: str, frame: dict, received_at: str, normalized_at: str,
     if venue == "kraken":
         trades = _kraken(frame)
     elif venue == "binance_us":
-        trades = _binance(frame)
+        trades = _binance(frame, received_at)
     else:
         raise ValueError("unsupported trade venue")
     for row in trades:

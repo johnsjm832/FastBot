@@ -36,3 +36,11 @@ python3 -m fastbot.capture live --permissions capture.local.toml --db observatio
 ```
 
 Check the per-venue status, rejected frames, feed silence, disconnects, gaps and duplicates. Verify both aggressor directions against permitted representative messages. Measure arrival lag and normalization lag separately. Future source timestamps are rejected under the F1 clock policy; repeated rejections warrant investigation of clock synchronization. A quiet market may have no trades even with a healthy connection. Duration and a clean exit alone do not certify completeness or latency. Validate the capture region, terms, disk growth and restart behavior before any continuous collection.
+
+## Interpreting diagnostics
+
+The receipt timestamp is when the application dequeues a complete WebSocket message. OS, library and scheduling delays precede it. The live normalization clock is taken after decoding and validation. UTC clocks support comparison across processes; monotonic deadlines bound connection attempts and trade silence. Retries use capped backoff and jitter. Each venue reconnects independently, while a SQLite failure stops the run. SQLite writes are synchronous, so disk stalls can delay both feeds. A load test is necessary before setting production timing budgets.
+
+Kraken supplies a per-book sequence number. A jump is recorded as a sequence gap. Binance.US supplies a trade ID; an ID jump is recorded separately because its continuity is unverified. A duplicate delivery, heartbeat or historical snapshot cannot demonstrate new trade activity. A resumed feed does not erase earlier gap notices. Check source IDs when querying the archive: synthetic replay and authorized capture use different provenance.
+
+In one local synthetic check, 1,000 distinct single-trade Binance.US frames were written sequentially to a new SQLite file with full synchronous commits. Time inside ingest totaled 1.52 seconds, with median 1.38 ms, p95 2.05 ms and p99 4.60 ms. The file occupied 794,624 bytes, contained 1,000 trades and passed SQLite integrity checking. This single Codex workspace run excluded WebSocket transport and used repeated frame shapes and fixed clocks. Disk latency, burst rates, compression and contention must be measured again on the intended host.

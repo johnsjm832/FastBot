@@ -61,6 +61,13 @@ class AdaptersTest(unittest.TestCase):
                 combined = {"stream": "btcusd@trade", "data": trade}
                 self.assertEqual(decode_test("binance_us", combined), [row])
 
+    def test_binance_publication_clock_bounds(self):
+        for published in (1735689600004, 1735689600011):
+            with self.subTest(published=published), self.assertRaisesRegex(ValueError, "publication"):
+                decode_test("binance_us", dict(binance_trade(), E=published))
+        for published in (1735689600005, 1735689600010):
+            self.assertEqual(len(decode_test("binance_us", dict(binance_trade(), E=published))), 1)
+
     def test_unknown_side_stays_unknown(self):
         trade = kraken_trade()
         del trade["side"]

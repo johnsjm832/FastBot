@@ -28,6 +28,7 @@ class _FeedReport:
     reconnects: int = 0
     messages: int = 0
     trade_frames: int = 0
+    stale_trade_frames: int = 0
     rejected_messages: int = 0
     gaps: int = 0
     gap_open: bool = False
@@ -115,7 +116,7 @@ async def _receive(store, venue, socket, report, deadline, stale_after, errors):
             break
         report.messages += 1
         if isinstance(raw, str):
-            kind = store.ingest(venue, raw, received_at, None, venue)
+            kind = store.ingest(venue, raw, received_at, None, venue, max_lag_seconds=stale_after)
             if kind == "trade":
                 report.trade_frames += 1
                 stale_at = received_tick + stale_after
@@ -125,6 +126,9 @@ async def _receive(store, venue, socket, report, deadline, stale_after, errors):
             elif kind == "rejected":
                 report.rejected_messages += 1
                 _mark_gap(store, venue, report, "rejected_frame", received_at)
+            elif kind == "stale_trade":
+                report.stale_trade_frames += 1
+                _mark_gap(store, venue, report, "stale_trade", received_at)
             elif kind == "subscription_error":
                 report.rejected_messages += 1
                 raise _FeedFailure("subscription_error", "Public trade subscription rejected", terminal=True)

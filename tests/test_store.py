@@ -39,6 +39,14 @@ class StoreTest(unittest.TestCase):
     def ingest(self, raw, received=RECEIVED, normalized=NORMALIZED, source='fixture'):
         return self.store.ingest('kraken', raw, received, normalized, source)
 
+    def test_kraken_system_state_is_persisted(self):
+        for state in ('maintenance', 'cancel_only', 'post_only', 'online'):
+            raw = json.dumps({'channel': 'status', 'type': 'update', 'data': [{'system': state}]})
+            expected = 'venue_online' if state == 'online' else 'venue_unavailable'
+            self.assertEqual(self.ingest(raw), expected)
+            self.assertEqual(self.reader.execute(
+                'SELECT kind,detail FROM notices ORDER BY id DESC LIMIT 1').fetchone(), (expected, state))
+
     def test_durable_exact_payload_and_normalized_fields(self):
         raw = batch(trade(7)).replace('10000.0', '10000.0000000000000001')
         self.assertEqual(self.ingest(raw), 'trade')
@@ -91,6 +99,58 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.reader.execute('SELECT received_at,normalized_at,frame_id FROM trades').fetchone(),
                          (RECEIVED, NORMALIZED, 2))
 
+    def test_same_raw_and_receipt_with_distinct_clocks_are_order_independent(self):
+        clocks = [EVENT, 'malformed', LATER, NORMALIZED]
+        for source, order in [('forward', clocks), ('reverse', clocks[::-1])]:
+            raw = batch(trade(7))
+            for attempt in range(2):
+                for supplied in order:
+                    result = self.ingest(raw, normalized=supplied, source=source)
+                    if supplied in (EVENT, 'malformed'):
+                        self.assertEqual(result, 'rejected')
+                    elif attempt:
+                        self.assertEqual(result, 'duplicate')
+            row = self.reader.execute(
+                'SELECT trades.normalized_at,raw_frames.supplied_normalized_at FROM trades '
+                'JOIN raw_frames ON trades.frame_id=raw_frames.id WHERE trades.source_id=?', (source,)).fetchone()
+            self.assertEqual(row, (NORMALIZED, NORMALIZED))
+            observations = self.reader.execute('SELECT supplied_normalized_at FROM raw_frames WHERE source_id=?',
+                                               (source,)).fetchall()
+            self.assertCountEqual(observations, [(clock,) for clock in clocks])
+            errors = self.reader.execute('SELECT kind,supplied_normalized_at FROM notices JOIN raw_frames '
+                                         'ON frame_id=raw_frames.id WHERE notices.source_id=?', (source,)).fetchall()
+            self.assertCountEqual(errors, [('clock_inversion', EVENT), ('invalid_frame', 'malformed')])
+
+    def test_live_clock_is_sampled_only_for_first_receipt(self):
+        raw = batch(trade(7))
+        with patch('fastbot.store._clock', side_effect=[NORMALIZED]) as clock:
+            self.assertEqual(self.ingest(raw, normalized=None), 'trade')
+            self.assertEqual(self.ingest(raw, normalized=None), 'duplicate')
+            self.assertEqual(self.ingest(raw, normalized=NORMALIZED), 'duplicate')
+        clock.assert_called_once_with()
+        self.assertCountEqual(self.reader.execute('SELECT supplied_normalized_at FROM raw_frames').fetchall(),
+                              [(None,), (NORMALIZED,)])
+
+    def test_v1_archive_is_left_intact_for_sqlite_readers(self):
+        legacy = self.path.with_name('legacy.db')
+        db = sqlite3.connect(legacy, isolation_level=None)
+        try:
+            db.execute('PRAGMA application_id=0x46425332')
+            db.execute('PRAGMA user_version=1')
+            db.execute('CREATE TABLE raw_frames (id INTEGER PRIMARY KEY, normalized_at TEXT)')
+            db.execute('INSERT INTO raw_frames VALUES (1,?)', (NORMALIZED,))
+        finally:
+            db.close()
+        contents = legacy.read_bytes()
+        with self.assertRaisesRegex(sqlite3.DatabaseError, 'use a new journal path'):
+            Store(legacy)
+        self.assertEqual(legacy.read_bytes(), contents)
+        db = sqlite3.connect(legacy.as_uri() + '?mode=ro', uri=True)
+        try:
+            self.assertEqual(db.execute('SELECT normalized_at FROM raw_frames').fetchall(), [(NORMALIZED,)])
+        finally:
+            db.close()
+
     def test_bad_clock_and_bad_json_are_auditable(self):
         self.assertEqual(self.ingest(batch(trade(5)), normalized=EVENT), 'rejected')
         self.assertEqual(self.ingest(batch(trade(6, timestamp=LATER))), 'rejected')
@@ -131,6 +191,15 @@ class StoreTest(unittest.TestCase):
         notices = self.reader.execute("SELECT detail FROM notices WHERE kind='stale_on_arrival'").fetchall()
         self.assertEqual(len(notices), 3)
         self.assertTrue(all('1.000000s' in detail and '0.5s' in detail for (detail,) in notices))
+
+    def test_lifecycle_and_frame_notices_preserve_source(self):
+        self.store.notice('kraken', 'connected', 'loopback transport', RECEIVED, source_id='loopback')
+        self.store.notice('kraken', 'connected', 'verified feed', RECEIVED, source_id='kraken')
+        self.store.notice('kraken', 'manual', 'operator observation', LATER)
+        self.ingest('broken frame', source='fixture')
+        rows = self.reader.execute('SELECT source_id,kind,frame_id FROM notices ORDER BY id').fetchall()
+        self.assertEqual(rows, [('loopback', 'connected', None), ('kraken', 'connected', None),
+                                ('operator', 'manual', None), ('fixture', 'invalid_frame', 1)])
 
     def test_storage_failure_rolls_back_and_disables_writer(self):
         self.reader.execute("CREATE TRIGGER disk_failure BEFORE INSERT ON trades BEGIN "

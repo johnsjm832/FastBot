@@ -3,9 +3,12 @@
 import asyncio
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import partial
 import json
 import math
 import random
+
+from fastbot.config import require_grants
 
 
 _ENDPOINTS = {
@@ -32,6 +35,7 @@ class _FeedReport:
     rejected_messages: int = 0
     gaps: int = 0
     gap_open: bool = False
+    venue_unavailable: bool = False
     last_failure: str | None = None
 
 
@@ -93,15 +97,15 @@ async def _bounded(awaitable, until, deadline, errors, kind, *, watching_trades=
         raise _FeedFailure(kind, type(exc).__name__) from exc
 
 
-def _mark_gap(store, venue, report, reason, at):
+def _mark_gap(notice, report, reason, at):
     report.last_failure = reason
     if not report.gap_open:
-        store.notice(venue, "gap", f"Possible trade coverage loss after {reason}", at)
+        notice("gap", f"Possible trade coverage loss after {reason}", at)
         report.gap_open = True
         report.gaps += 1
 
 
-async def _receive(store, venue, socket, report, deadline, stale_after, errors):
+async def _receive(socket, ingest, notice, report, deadline, stale_after, errors):
     loop = asyncio.get_running_loop()
     stale_at = loop.time() + stale_after
     while loop.time() < deadline:
@@ -116,19 +120,24 @@ async def _receive(store, venue, socket, report, deadline, stale_after, errors):
             break
         report.messages += 1
         if isinstance(raw, str):
-            kind = store.ingest(venue, raw, received_at, None, venue, max_lag_seconds=stale_after)
-            if kind == "trade":
+            kind = ingest(raw, received_at)
+            if kind == "trade" and not report.venue_unavailable:
                 report.trade_frames += 1
                 stale_at = received_tick + stale_after
                 if report.gap_open:
-                    store.notice(venue, "resumed", "Eligible trade delivery resumed", _utc_now())
+                    notice("resumed", "Eligible trade delivery resumed", _utc_now())
                     report.gap_open = False
             elif kind == "rejected":
                 report.rejected_messages += 1
-                _mark_gap(store, venue, report, "rejected_frame", received_at)
+                _mark_gap(notice, report, "rejected_frame", received_at)
             elif kind == "stale_trade":
                 report.stale_trade_frames += 1
-                _mark_gap(store, venue, report, "stale_trade", received_at)
+                _mark_gap(notice, report, "stale_trade", received_at)
+            elif kind == "venue_unavailable":
+                report.venue_unavailable = True
+                _mark_gap(notice, report, "venue_unavailable", received_at)
+            elif kind == "venue_online":
+                report.venue_unavailable = False
             elif kind == "subscription_error":
                 report.rejected_messages += 1
                 raise _FeedFailure("subscription_error", "Public trade subscription rejected", terminal=True)
@@ -136,16 +145,19 @@ async def _receive(store, venue, socket, report, deadline, stale_after, errors):
                 raise _FeedFailure("server_shutdown", "Venue announced a server shutdown")
         else:
             report.rejected_messages += 1
-            store.notice(venue, "unexpected_frame", "Expected a WebSocket text message", received_at)
-            _mark_gap(store, venue, report, "unexpected_frame", received_at)
+            notice("unexpected_frame", "Expected a WebSocket text message", received_at)
+            _mark_gap(notice, report, "unexpected_frame", received_at)
         # A busy socket can have another message already queued. Give peers a turn.
         await asyncio.sleep(0)
 
 
-async def _run_feed(store, venue, deadline, stale_after, connect_timeout, max_retries,
+async def _run_feed(store, venue, source_id, deadline, stale_after, connect_timeout, max_retries,
                     backoff_initial, backoff_cap, connector, errors):
     loop = asyncio.get_running_loop()
     report = _FeedReport()
+    initial_counts = store.gap_counts(venue, source_id)
+    notice = partial(store.notice, venue, source_id=source_id)
+    ingest = partial(store.ingest, venue, normalized_at=None, source_id=source_id, max_lag_seconds=stale_after)
     backoff = backoff_initial
     while loop.time() < deadline:
         socket = None
@@ -157,7 +169,7 @@ async def _run_feed(store, venue, deadline, stale_after, connect_timeout, max_re
             )
             report.connections += 1
             report.reconnects = report.connections - 1
-            store.notice(venue, "connected", f"Public WebSocket opened on attempt {report.attempts}", _utc_now())
+            notice("connected", f"Public WebSocket opened on attempt {report.attempts}", _utc_now())
             if loop.time() >= deadline:
                 break
             if venue == "kraken":
@@ -165,11 +177,11 @@ async def _run_feed(store, venue, deadline, stale_after, connect_timeout, max_re
                     socket.send(_KRAKEN_SUBSCRIPTION), min(deadline, loop.time() + connect_timeout),
                     deadline, errors, "send_error",
                 )
-            await _receive(store, venue, socket, report, deadline, stale_after, errors)
+            await _receive(socket, ingest, notice, report, deadline, stale_after, errors)
         except _FeedFailure as exc:
             now = _utc_now()
-            store.notice(venue, exc.kind, str(exc), now)
-            _mark_gap(store, venue, report, exc.kind, now)
+            notice(exc.kind, str(exc), now)
+            _mark_gap(notice, report, exc.kind, now)
             if exc.terminal:
                 report.status = "failed"
                 break
@@ -186,25 +198,28 @@ async def _run_feed(store, venue, deadline, stale_after, connect_timeout, max_re
                     async with asyncio.timeout(_CLOSE_TIMEOUT):
                         await socket.close()
                 except errors as exc:
-                    store.notice(venue, "close_error", type(exc).__name__, _utc_now())
+                    notice("close_error", type(exc).__name__, _utc_now())
         delay = min(backoff_cap, backoff * random.uniform(1, 1.1))
         await asyncio.sleep(min(delay, max(0, deadline - loop.time())))
         backoff = min(backoff_cap, backoff * 2)
 
     if report.trade_frames == 0:
-        store.notice(venue, "no_trades", "No eligible live trade frame before collection stopped", _utc_now())
+        notice("no_trades", "No eligible live trade frame before collection stopped", _utc_now())
     elif report.status == "unavailable":
         report.status = "ended_unhealthy" if report.gap_open else "completed"
-    return asdict(report)
+    final_counts = store.gap_counts(venue, source_id)
+    return asdict(report) | {kind: count - initial_counts[kind] for kind, count in final_counts.items()}
 
 
 async def collect(store, venues, *, duration=30.0, stale_after=5.0, max_retries=2,
                   connect_timeout=10.0, backoff_initial=1.0, backoff_cap=8.0,
-                  connector=None):
+                  permissions=None, connector=None):
     """Collect from the selected public feeds for one bounded time window.
 
-    An injected async connector takes an endpoint and returns a socket with
-    async send, recv and close methods. The caller owns the store.
+    The default connector requires capture grants. An injected async connector
+    takes an endpoint and returns a socket with async send, recv and close
+    methods. Deliveries from injected sockets have synthetic provenance. The
+    caller owns the store.
     """
     names = tuple(venues)
     if (not names or any(type(name) is not str or name not in _ENDPOINTS for name in names)
@@ -221,11 +236,13 @@ async def collect(store, venues, *, duration=30.0, stale_after=5.0, max_retries=
     if type(max_retries) is not int or max_retries < 0:
         raise ValueError("max_retries must be a nonnegative integer")
     errors = (OSError,)
-    if connector is None:
+    public = connector is None
+    if public:
+        require_grants(permissions, names)
         connector, errors = _public_connector()
     deadline = asyncio.get_running_loop().time() + duration
     tasks = [asyncio.create_task(_run_feed(
-        store, name, deadline, stale_after, connect_timeout, max_retries,
+        store, name, name if public else "synthetic", deadline, stale_after, connect_timeout, max_retries,
         backoff_initial, backoff_cap, connector, errors,
     )) for name in names]
     try:

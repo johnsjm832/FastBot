@@ -1,8 +1,11 @@
-"""Strict local configuration and source grants for Phase F1."""
+"""Strict local configuration and source grants."""
 
 from dataclasses import dataclass
 from pathlib import Path
 import tomllib
+
+
+CAPTURE_VENUES = ("kraken", "binance_us")
 
 
 class ConfigurationError(ValueError):
@@ -76,3 +79,16 @@ def load_permissions(path: str | Path) -> SourcePermissions:
     if uses not in ([], ["replay"]):
         raise ConfigurationError(f"{path}: synthetic uses must be [] or ['replay']")
     return SourcePermissions(1, bool(uses))
+
+
+def require_grants(path: str | Path | None, venues) -> None:
+    """Require a documented public capture and retention grant for each venue."""
+    if path is None:
+        raise PermissionDenied("a capture permission manifest is required")
+    grants = _read_v1(path, {"grants"})["grants"]
+    if not isinstance(grants, dict) or grants.keys() - set(CAPTURE_VENUES):
+        raise ConfigurationError("invalid capture grants")
+    for venue in venues:
+        reference = grants.get(venue)
+        if not isinstance(reference, str) or not reference.strip():
+            raise PermissionDenied(f"{venue}: missing authorization for capture and local retention")

@@ -5,28 +5,11 @@ import asyncio
 import json
 import math
 import sqlite3
-import tomllib
 from collections import Counter
 from pathlib import Path
 
+from fastbot.config import CAPTURE_VENUES, require_grants
 from fastbot.store import Store
-
-VENUES = ("kraken", "binance_us")
-
-
-def require_grants(path, venues):
-    with path.open("rb") as stream:
-        manifest = tomllib.load(stream)
-    if (set(manifest) != {"schema_version", "grants"}
-            or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1):
-        raise ValueError("expected capture permission manifest v1")
-    grants = manifest["grants"]
-    if not isinstance(grants, dict) or grants.keys() - set(VENUES):
-        raise ValueError("invalid capture grants")
-    for venue in venues:
-        reference = grants.get(venue)
-        if not isinstance(reference, str) or not reference.strip():
-            raise ValueError(f"{venue}: missing authorization for capture and local retention")
 
 
 def replay_fixture(store, path):
@@ -38,7 +21,7 @@ def replay_fixture(store, path):
             if not isinstance(envelope, dict) or set(envelope) != fields:
                 raise ValueError(f"line {number}: invalid local envelope")
             venue = envelope["venue"]
-            if venue not in VENUES or not all(isinstance(value, str) for value in envelope.values()):
+            if venue not in CAPTURE_VENUES or not all(isinstance(value, str) for value in envelope.values()):
                 raise ValueError(f"line {number}: unsupported venue or field type")
             status = store.ingest(venue, envelope["raw"], envelope["received_at"],
                                   envelope["normalized_at"], "synthetic")
@@ -53,14 +36,14 @@ def main(argv=None):
     replay.add_argument("--fixture", type=Path, default=Path("fixtures/stream.jsonl"))
     live = modes.add_parser("live", help="capture public trades with documented operator grants")
     live.add_argument("--permissions", type=Path, required=True)
-    live.add_argument("--venue", choices=VENUES, action="append")
+    live.add_argument("--venue", choices=CAPTURE_VENUES, action="append")
     live.add_argument("--seconds", type=float, default=30.0)
     for command in (replay, live):
         command.add_argument("--db", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         if args.mode == "live":
-            venues = tuple(dict.fromkeys(args.venue or VENUES))
+            venues = tuple(dict.fromkeys(args.venue or CAPTURE_VENUES))
             require_grants(args.permissions, venues)
             if not math.isfinite(args.seconds) or not 0 < args.seconds <= 3600:
                 raise ValueError("--seconds must be positive and at most 3600")
@@ -68,7 +51,7 @@ def main(argv=None):
         store = Store(args.db)
         try:
             if args.mode == "live":
-                report = asyncio.run(collect(store, venues, duration=args.seconds))
+                report = asyncio.run(collect(store, venues, duration=args.seconds, permissions=args.permissions))
             else:
                 report = replay_fixture(store, args.fixture)
         finally:

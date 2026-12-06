@@ -1,8 +1,13 @@
 import asyncio
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
+from fastbot.config import PermissionDenied
+from fastbot.store import Store
 from fastbot.stream import collect
 
 
@@ -15,11 +20,14 @@ class MemoryStore:
         self.messages.append((venue, raw, received_at, normalized_at, source_id, max_lag_seconds))
         return "trade" if raw.startswith("trade") else raw
 
-    def notice(self, venue, kind, detail, at):
-        self.notices.append((venue, kind, detail, at))
+    def notice(self, venue, kind, detail, at, *, source_id):
+        self.notices.append((venue, kind, detail, at, source_id))
+
+    def gap_counts(self, venue, source_id):
+        return {"sequence_gaps": 0, "trade_id_discontinuities": 0}
 
     def notice_kinds(self, venue):
-        return [kind for source, kind, _, _ in self.notices if source == venue]
+        return [kind for source, kind, _, _, _ in self.notices if source == venue]
 
 
 class FakeSocket:
@@ -84,11 +92,12 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(datetime.fromisoformat(received_at).utcoffset(), timedelta())
             self.assertTrue(received_at.endswith("Z"))
             self.assertIsNone(normalized_at)
-            self.assertEqual(source_id, venue)
+            self.assertEqual(source_id, "synthetic")
             self.assertEqual(max_lag, 5.0)
         self.assertEqual({row[1] for row in store.messages}, {
             "control", "trade from Binance.US", "trade from Kraken",
         })
+        self.assertEqual({row[4] for row in store.notices}, {"synthetic"})
 
     async def test_reconnect_resubscribes_and_reports_gap_and_resumption(self):
         store = MemoryStore()
@@ -190,6 +199,45 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("subscription_error", store.notice_kinds("kraken"))
         self.assertTrue(socket.closed)
 
+    async def test_venue_unavailable_requires_online_status_and_fresh_trade(self):
+        cases = (
+            (("trade during maintenance",), "ended_unhealthy", 1, True),
+            (("venue_online", "duplicate"), "ended_unhealthy", 1, False),
+            (("venue_online", "trade after online"), "completed", 2, False),
+        )
+        for messages, status, trade_frames, unavailable in cases:
+            with self.subTest(messages=messages):
+                store = MemoryStore()
+                socket = FakeSocket("trade before maintenance", "venue_unavailable", *messages)
+
+                async def connect(endpoint):
+                    return socket
+
+                report = (await collect(store, ("kraken",), connector=connect, duration=0.07))["kraken"]
+                self.assertEqual(report["status"], status)
+                self.assertEqual(report["trade_frames"], trade_frames)
+                self.assertEqual(report["venue_unavailable"], unavailable)
+                self.assertEqual(report["gaps"], 1)
+
+    async def test_venue_unavailable_persists_across_unverified_reconnect(self):
+        store = MemoryStore()
+        sockets = iter((
+            FakeSocket("trade before maintenance", "venue_unavailable", ConnectionResetError()),
+            FakeSocket("trade without online status"),
+        ))
+
+        async def connect(endpoint):
+            return next(sockets)
+
+        report = (await collect(
+            store, ("kraken",), connector=connect, duration=0.12,
+            backoff_initial=0.005, backoff_cap=0.01,
+        ))["kraken"]
+        self.assertEqual(report["status"], "ended_unhealthy")
+        self.assertEqual(report["reconnects"], 1)
+        self.assertEqual(report["trade_frames"], 1)
+        self.assertTrue(report["venue_unavailable"])
+
     async def test_no_trade_before_deadline_is_unavailable(self):
         store = MemoryStore()
         socket = FakeSocket("control")
@@ -233,3 +281,63 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(venues=venues, options=options), self.assertRaises(ValueError):
                 await collect(MemoryStore(), venues, connector=connect, **options)
+
+    async def test_public_connector_requires_scoped_capture_grants(self):
+        allowed = FakeSocket("trade")
+
+        async def connect(endpoint):
+            return allowed
+
+        with tempfile.TemporaryDirectory() as directory:
+            permissions = Path(directory) / "grants.toml"
+            permissions.write_text('schema_version=1\n[grants]\nkraken="test evidence"\n', encoding="utf-8")
+            with patch("fastbot.stream._public_connector", return_value=(connect, (OSError,))) as public:
+                with self.assertRaises(PermissionDenied):
+                    await collect(MemoryStore(), ("kraken",))
+                with self.assertRaises(PermissionDenied):
+                    await collect(MemoryStore(), ("kraken", "binance_us"), permissions=permissions)
+                public.assert_not_called()
+                store = MemoryStore()
+                result = await collect(store, ("kraken",), duration=0.03, permissions=permissions)
+                public.assert_called_once()
+                self.assertEqual(result["kraken"]["status"], "completed")
+                self.assertEqual(store.messages[0][4], "kraken")
+                self.assertEqual(store.notices[0][4], "kraken")
+
+    async def test_reports_source_scoped_sequence_and_trade_id_deltas(self):
+        envelopes = [json.loads(line) for line in Path("fixtures/stream.jsonl").read_text().splitlines()]
+        kraken = json.loads(next(item["raw"] for item in envelopes if item["venue"] == "kraken"))
+        binance = json.loads(next(item["raw"] for item in envelopes if item["venue"] == "binance_us"))
+        instant = datetime.now(UTC)
+        received = instant.isoformat().replace("+00:00", "Z")
+        kraken["type"] = "update"
+        kraken["data"][0]["timestamp"] = (instant - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+        binance["T"] = binance["E"] = int((instant - timedelta(seconds=1)).timestamp() * 1000)
+
+        def kraken_trade(trade_id):
+            kraken["data"][0]["trade_id"] = trade_id
+            return json.dumps(kraken)
+
+        def binance_trade(trade_id):
+            binance["t"] = trade_id
+            return json.dumps(binance)
+
+        sockets = {
+            "wss://ws.kraken.com/v2": FakeSocket(kraken_trade(1), kraken_trade(3)),
+            "wss://stream.binance.us:9443/ws/btcusd@trade": FakeSocket(binance_trade(1), binance_trade(3)),
+        }
+
+        async def connect(endpoint):
+            return sockets[endpoint]
+
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        for trade_id in (1, 3):
+            store.ingest("kraken", kraken_trade(trade_id), received, received, "kraken")
+        result = await collect(store, ("kraken", "binance_us"), connector=connect, duration=0.10)
+        self.assertEqual(result["kraken"]["sequence_gaps"], 1)
+        self.assertEqual(result["kraken"]["trade_id_discontinuities"], 0)
+        self.assertEqual(result["binance_us"]["sequence_gaps"], 0)
+        self.assertEqual(result["binance_us"]["trade_id_discontinuities"], 1)
+        self.assertEqual(store.gap_counts("kraken", "kraken")["sequence_gaps"], 1)
+        self.assertEqual(store.gap_counts("kraken", "synthetic")["sequence_gaps"], 1)

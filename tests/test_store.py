@@ -39,6 +39,15 @@ class StoreTest(unittest.TestCase):
     def ingest(self, raw, received=RECEIVED, normalized=NORMALIZED, source='fixture'):
         return self.store.ingest('kraken', raw, received, normalized, source)
 
+    def test_mixed_kraken_control_is_audited_and_writer_recovers(self):
+        raw = json.dumps({"method": "subscribe", "success": True, "channel": "status",
+                          "result": {"channel": "trade", "symbol": "BTC/USD"}})
+        self.assertEqual(self.ingest(raw), "rejected")
+        self.assertEqual(self.ingest(batch(trade(1))), "trade")
+        archived = self.reader.execute("SELECT payload_zlib FROM raw_frames WHERE status='rejected'").fetchone()
+        self.assertEqual(zlib.decompress(archived[0]).decode(), raw)
+        self.assertEqual(self.reader.execute("SELECT COUNT(*) FROM trades").fetchone()[0], 1)
+
     def test_kraken_system_state_is_persisted(self):
         for state in ('maintenance', 'cancel_only', 'post_only', 'online'):
             raw = json.dumps({'channel': 'status', 'type': 'update', 'data': [{'system': state}]})

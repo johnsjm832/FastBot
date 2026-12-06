@@ -33,6 +33,8 @@ def _kraken_amount(value, name):
 
 
 def _kraken(frame):
+    if "method" in frame and "channel" in frame:
+        raise ValueError("ambiguous Kraken method and channel envelope")
     if "error" in frame or frame.get("success") is False:
         raise SubscriptionError("Kraken reported a request error")
     if frame.get("method") == "subscribe":

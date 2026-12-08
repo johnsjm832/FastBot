@@ -22,3 +22,5 @@ Use `python3 -m fastbot --help` for local file options and the point-in-time cut
 - [Feasibility, architecture and security](docs/FEASIBILITY.md)
 - [Independent F0–F2 review](docs/F0-F2_REVIEW.md)
 - [Peer review cadence](AGENTS.md)
+
+For development assignments, start with the [agent instructions](AGENTS.md) and [current project state](development/STATE.md).
